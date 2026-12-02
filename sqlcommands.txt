@@ -1,0 +1,279 @@
+SAMPLE UPI - TABLE SCHEMA AND SQL COMMANDS
+==========================================
+
+Connect pgAdmin's Query Tool to the sample_upi database. Section 1 documents the
+table definitions; schema.sql already creates them, so do not execute those
+CREATE TABLE statements a second time on an existing database. Run the other
+examples individually as needed. Data-changing examples modify the database.
+schema.sql creates and seeds the tables, triggers, and transfer_money() function.
+
+
+1. TABLE SCHEMA
+---------------
+
+users: one row per person
+
+CREATE TABLE users (
+    user_id  SERIAL PRIMARY KEY,
+    name     VARCHAR(60) NOT NULL,
+    dob      DATE NOT NULL
+);
+
+bank: one row per bank account; a user may have multiple accounts
+
+CREATE TABLE bank (
+    bank_id    SERIAL PRIMARY KEY,
+    user_id    INT NOT NULL REFERENCES users(user_id),
+    bank_name  VARCHAR(40) NOT NULL,
+    UNIQUE (user_id, bank_name)
+);
+
+balance: one current balance per bank account
+
+CREATE TABLE balance (
+    bank_id      INT PRIMARY KEY REFERENCES bank(bank_id),
+    user_id      INT NOT NULL REFERENCES users(user_id),
+    balance_amt  NUMERIC(12,2) NOT NULL CHECK (balance_amt >= 0)
+);
+
+log: one row for each recorded debit or credit
+
+CREATE TABLE log (
+    log_id        SERIAL PRIMARY KEY,
+    bank_id       INT NOT NULL,
+    user_id       INT NOT NULL,
+    txn_type      VARCHAR(10) NOT NULL CHECK (txn_type IN ('PAY','RECEIVE')),
+    amount        NUMERIC(12,2) NOT NULL,
+    balance_after NUMERIC(12,2) NOT NULL,
+    peer_bank_id  INT,
+    txn_time      TIMESTAMP NOT NULL DEFAULT now()
+);
+
+Relationships and app rules:
+- users.user_id -> bank.user_id: one user can hold many bank accounts.
+- bank.bank_id -> balance.bank_id: each bank account has one balance row.
+- The log records which account changed and the other account, if applicable.
+- The lowest bank_id for a user is the default account used when receiving a payment.
+- transfer_money() debits the sender and credits the recipient's default account in one transaction.
+- A bank account can send up to Rs.50,000 per database day. Incoming transfers have no daily cap.
+- Balance changes made with UPDATE are automatically recorded by the log trigger. A debit is also checked against the daily outgoing cap.
+
+
+2. VIEW TABLE DATA
+------------------
+
+-- Show every user
+SELECT * FROM users ORDER BY user_id;
+
+-- Show accounts and opening/current balances
+SELECT b.bank_id, u.name, b.bank_name, bl.balance_amt
+FROM bank b
+JOIN users u ON u.user_id = b.user_id
+JOIN balance bl ON bl.bank_id = b.bank_id
+ORDER BY u.user_id, b.bank_id;
+
+-- Count accounts held by every user
+SELECT u.user_id, u.name, COUNT(b.bank_id) AS account_count
+FROM users u
+LEFT JOIN bank b ON b.user_id = u.user_id
+GROUP BY u.user_id, u.name
+ORDER BY u.user_id;
+
+-- Find users who hold more than one account
+SELECT u.name, COUNT(b.bank_id) AS account_count
+FROM users u
+JOIN bank b ON b.user_id = u.user_id
+GROUP BY u.user_id, u.name
+HAVING COUNT(b.bank_id) > 1
+ORDER BY account_count DESC;
+
+-- Show each user's accounts and total balance across them
+SELECT u.user_id, u.name,
+       COUNT(b.bank_id) AS account_count,
+       COALESCE(SUM(bl.balance_amt), 0) AS total_balance
+FROM users u
+LEFT JOIN bank b ON b.user_id = u.user_id
+LEFT JOIN balance bl ON bl.bank_id = b.bank_id
+GROUP BY u.user_id, u.name
+ORDER BY total_balance DESC;
+
+-- Find one user by name (names in the seed data include Aarav Sharma and Priya Nair)
+SELECT user_id, name, dob
+FROM users
+WHERE name ILIKE '%aarav%';
+
+-- List one user's accounts and mark their default account (lowest bank_id)
+SELECT b.bank_id, b.bank_name,
+       CASE WHEN b.bank_id = (
+           SELECT MIN(b2.bank_id) FROM bank b2 WHERE b2.user_id = b.user_id
+       ) THEN 'Default' ELSE '' END AS account_status
+FROM bank b
+JOIN users u ON u.user_id = b.user_id
+WHERE u.name = 'Aarav Sharma'
+ORDER BY b.bank_id;
+
+
+3. CHECK DAILY OUTGOING USAGE
+-----------------------------
+
+-- Today's sent amount and remaining limit for each account
+SELECT b.bank_id, u.name, b.bank_name,
+       COALESCE(SUM(l.amount) FILTER (WHERE l.txn_type = 'PAY'), 0) AS sent_today,
+       GREATEST(0, 50000 - COALESCE(SUM(l.amount) FILTER (WHERE l.txn_type = 'PAY'), 0)) AS outgoing_left
+FROM bank b
+JOIN users u ON u.user_id = b.user_id
+LEFT JOIN log l ON l.bank_id = b.bank_id AND l.txn_time::date = CURRENT_DATE
+GROUP BY b.bank_id, u.name, b.bank_name
+ORDER BY u.name, b.bank_id;
+
+-- Total money received by each account today (there is no incoming limit)
+SELECT b.bank_id, u.name, b.bank_name,
+       COALESCE(SUM(l.amount), 0) AS received_today
+FROM bank b
+JOIN users u ON u.user_id = b.user_id
+LEFT JOIN log l ON l.bank_id = b.bank_id
+               AND l.txn_type = 'RECEIVE'
+               AND l.txn_time::date = CURRENT_DATE
+GROUP BY b.bank_id, u.name, b.bank_name
+ORDER BY u.name, b.bank_id;
+
+
+4. VIEW TRANSACTION HISTORY
+---------------------------
+
+-- All transactions, newest first
+SELECT *
+FROM log
+ORDER BY txn_time DESC, log_id DESC;
+
+-- Readable transaction history for one user's account
+SELECT l.log_id, l.txn_type, l.amount, l.balance_after, l.txn_time,
+       peer.name AS other_user, peer_bank.bank_name AS other_bank
+FROM log l
+LEFT JOIN bank peer_bank ON peer_bank.bank_id = l.peer_bank_id
+LEFT JOIN users peer ON peer.user_id = peer_bank.user_id
+WHERE l.bank_id = (
+    SELECT b.bank_id
+    FROM bank b JOIN users u ON u.user_id = b.user_id
+    WHERE u.name = 'Aarav Sharma'
+    ORDER BY b.bank_id
+    LIMIT 1
+)
+ORDER BY l.txn_time DESC, l.log_id DESC;
+
+-- Total sent and received per account
+SELECT b.bank_id, u.name,
+       COALESCE(SUM(l.amount) FILTER (WHERE l.txn_type = 'PAY'), 0) AS total_sent,
+       COALESCE(SUM(l.amount) FILTER (WHERE l.txn_type = 'RECEIVE'), 0) AS total_received
+FROM bank b
+JOIN users u ON u.user_id = b.user_id
+LEFT JOIN log l ON l.bank_id = b.bank_id
+GROUP BY b.bank_id, u.name
+ORDER BY u.name, b.bank_id;
+
+
+5. INSERT NEW DATA
+------------------
+
+-- Add a user; RETURNING displays the generated user_id
+INSERT INTO users (name, dob)
+VALUES ('Test User', DATE '2000-01-15')
+RETURNING user_id, name;
+
+-- Add a bank account and its starting balance together.
+-- Use a bank name the user does not already have (the pair must be unique).
+WITH new_account AS (
+    INSERT INTO bank (user_id, bank_name)
+    SELECT user_id, 'SBI'
+    FROM users
+    WHERE name = 'Test User'
+    RETURNING bank_id, user_id
+)
+INSERT INTO balance (bank_id, user_id, balance_amt)
+SELECT bank_id, user_id, 15000.00
+FROM new_account
+RETURNING bank_id, balance_amt;
+
+-- Add a transaction by making a real payment with the function below.
+-- Do not manually INSERT a log row for a payment; transfer_money() creates both log rows.
+
+
+6. UPDATE DATA
+--------------
+
+-- Correct a user's name or date of birth
+UPDATE users
+SET name = 'Test User Updated', dob = DATE '2000-02-15'
+WHERE name = 'Test User';
+
+-- Rename one account. Use a bank name not already assigned to that user.
+UPDATE bank
+SET bank_name = 'Sample Bank Updated'
+WHERE bank_id = 1;
+
+-- Add a manual credit/adjustment to an account.
+-- The balance trigger records this as RECEIVE with no peer account.
+UPDATE balance
+SET balance_amt = balance_amt + 500.00
+WHERE bank_id = 1;
+
+-- Find the latest balance after an update
+SELECT bank_id, balance_amt
+FROM balance
+WHERE bank_id = 1;
+
+
+7. TRANSFER MONEY (RECOMMENDED PAYMENT OPERATION)
+-------------------------------------------------
+
+-- Pays Rs.250 from Aarav Sharma's lowest-ID account to Priya Nair.
+-- The recipient's lowest-ID account is credited automatically.
+-- The result is the sender's balance after the payment. Both accounts' log rows
+-- are created automatically. The function rejects insufficient funds, self-payments,
+-- missing accounts, and any payment that would exceed the sender's Rs.50,000 daily cap.
+SELECT transfer_money(
+    (SELECT b.bank_id
+     FROM bank b JOIN users u ON u.user_id = b.user_id
+     WHERE u.name = 'Aarav Sharma'
+     ORDER BY b.bank_id
+     LIMIT 1),
+    (SELECT user_id FROM users WHERE name = 'Priya Nair'),
+    250.00
+) AS sender_balance_after;
+
+-- Confirm the balances and newly created log rows
+SELECT u.name, b.bank_name, bl.balance_amt
+FROM bank b
+JOIN users u ON u.user_id = b.user_id
+JOIN balance bl ON bl.bank_id = b.bank_id
+WHERE u.name IN ('Aarav Sharma', 'Priya Nair')
+ORDER BY u.name, b.bank_id;
+
+SELECT * FROM log ORDER BY log_id DESC LIMIT 10;
+
+
+8. DELETE DATA (USE CAREFULLY)
+------------------------------
+
+-- Delete one bank account and its history. Replace 1 with the account ID to remove.
+-- This also removes history where this account was the other/peer account.
+BEGIN;
+DELETE FROM log WHERE bank_id = 1 OR peer_bank_id = 1;
+DELETE FROM balance WHERE bank_id = 1;
+DELETE FROM bank WHERE bank_id = 1;
+COMMIT;
+
+-- Delete a user and all their accounts/history. Replace the name as needed.
+BEGIN;
+DELETE FROM log
+WHERE user_id = (SELECT user_id FROM users WHERE name = 'Test User')
+   OR bank_id IN (SELECT bank_id FROM bank WHERE user_id = (SELECT user_id FROM users WHERE name = 'Test User'))
+   OR peer_bank_id IN (SELECT bank_id FROM bank WHERE user_id = (SELECT user_id FROM users WHERE name = 'Test User'));
+DELETE FROM balance
+WHERE bank_id IN (SELECT bank_id FROM bank WHERE user_id = (SELECT user_id FROM users WHERE name = 'Test User'));
+DELETE FROM bank WHERE user_id = (SELECT user_id FROM users WHERE name = 'Test User');
+DELETE FROM users WHERE name = 'Test User';
+COMMIT;
+
+-- To undo a deletion before COMMIT, run ROLLBACK instead of COMMIT.
+-- Running schema.sql recreates all tables and sample data from scratch.
